@@ -28,8 +28,13 @@ jobs:
   build:
     name: 'Build a package'
     runs-on: windows-2022
+    outputs:
+      sign_release: ${{ steps.release_mode.outputs.enabled }}
+      package_id: ${{ steps.upload_release_package.outputs.artifact-id }}
+      cache_key: ${{ steps.build_cache_key.outputs.key }}
+      signing_inputs_id: ${{ steps.upload_signing_inputs.outputs.artifact-id }}
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Show GitHub context
         env:
           GITHUB_CONTEXT: ${{ toJson(github) }}
@@ -39,13 +44,13 @@ jobs:
         run: echo "VERSION=${GITHUB_REF/refs\/tags\//}" >> $GITHUB_OUTPUT
         shell: bash
       - name: Install Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '24.x'
       - name: Install dependencies
         run: yarn install --immutable --immutable-cache --check-cache
       - name: Add MSBuild to PATH
-        uses: microsoft/setup-msbuild@v1
+        uses: microsoft/setup-msbuild@ede762b26a2de8d110bb5a3db4d7e0e080c0e917 # v1
       - name: Configure
         run: cmake -H"${{ github.workspace }}" -B"${{env.BUILD_DIRECTORY}}" -G"Visual Studio 17 2022" -A x64 -DNODEJS_VERSION="${{env.ELECTRON_VERSION}}" -DCMAKE_INSTALL_PREFIX="${{env.INSTALL_PACKAGE_PATH}}"
         env:
@@ -57,11 +62,54 @@ jobs:
         run: node ci/bump-version.js "${{ steps.get_version.outputs.VERSION }}" "${{env.PACKAGE_PATH}}"
         env:
           PACKAGE_PATH: "${{env.BUILD_DIRECTORY}}/${{env.DISTRIBUTE_DIRECTORY}}/${{env.PACKAGE_DIRECTORY}}"
+      - name: Select Windows release mode
+        id: release_mode
+        if: github.event_name == 'push' && github.ref_type == 'tag' && vars.WINDOWS_RELEASE_SIGNING == 'true'
+        env:
+          RELEASE_REF_PROTECTED: ${{ github.ref_protected }}
+          SIGNING_RUNNER_GROUP: ${{ vars.WINDOWS_SIGNING_RUNNER_GROUP }}
+        run: |
+          if ($env:RELEASE_REF_PROTECTED -ne 'true') {
+            throw 'Windows release signing requires a protected release tag'
+          }
+          if ([string]::IsNullOrWhiteSpace($env:SIGNING_RUNNER_GROUP)) {
+            throw 'Configure the restricted WINDOWS_SIGNING_RUNNER_GROUP before enabling release signing'
+          }
+          "enabled=true" >> $env:GITHUB_OUTPUT
+        shell: pwsh
+      - name: Upload Windows release package
+        id: upload_release_package
+        if: steps.release_mode.outputs.enabled == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: windows-release-package
+          path: ${{ env.BUILD_DIRECTORY }}/${{ env.DISTRIBUTE_DIRECTORY }}/${{ env.PACKAGE_DIRECTORY }}/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Upload release binaries for signing
+        id: upload_signing_inputs
+        if: steps.release_mode.outputs.enabled == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: unsigned-windows-binaries
+          path: |
+            ${{ env.BUILD_DIRECTORY }}/${{ env.DISTRIBUTE_DIRECTORY }}/${{ env.PACKAGE_DIRECTORY }}/game_overlay.node
+          if-no-files-found: error
+          retention-days: 7
+      - name: Choose build cache key
+        id: build_cache_key
+        shell: pwsh
+        run: |
+          $key = "${env:RUNNER_OS}-build-$env:GITHUB_SHA"
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $key += "-${env:GITHUB_RUN_ID}-$env:GITHUB_RUN_ATTEMPT"
+          }
+          "key=$key" >> $env:GITHUB_OUTPUT
       - name: Cache build
-        uses: actions/cache@v3
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{env.BUILD_DIRECTORY}}
-          key: ${{ runner.os }}-build-${{ github.sha }}
+          key: ${{ steps.build_cache_key.outputs.key }}
 
   upload_debug_symbols:
     needs: build
@@ -85,15 +133,15 @@ jobs:
         shell: powershell
       - name: Get build from cache
         id: cache-check
-        uses: actions/cache@v3
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{env.BUILD_DIRECTORY}}
-          key: ${{ runner.os }}-build-${{ github.sha }}
+          key: ${{ needs.build.outputs.cache_key }}
       - name: Check cache
         if: steps.cache-check.outputs.cache-hit != 'true'
         run: exit 1
       - name: Fetch symsrv-scripts
-        uses: actions/checkout@v3
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 2
           repository: streamlabs/symsrv-scripts
@@ -105,37 +153,155 @@ jobs:
           AWS_SYMB_SECRET_ACCESS_KEY: ${{secrets.AWS_SYMB_SECRET_ACCESS_KEY}}
         shell: powershell
 
-  upload_release_package:
+  sign_windows_release:
     needs: build
+    if: needs.build.outputs.sign_release == 'true'
+    runs-on:
+      group: ${{ vars.WINDOWS_SIGNING_RUNNER_GROUP }}
+      labels: signing
+    outputs:
+      signed_binaries_id: ${{ steps.upload_signed_binaries.outputs.artifact-id }}
+    environment: windows-release-signing
+    timeout-minutes: 15
+    steps:
+      - name: Create signing directory
+        id: staging
+        shell: powershell
+        run: |
+          $directory = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString())
+          New-Item -Path $directory -ItemType Directory -ErrorAction Stop | Out-Null
+          "directory=$directory" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          artifact-ids: ${{ needs.build.outputs.signing_inputs_id || 'missing' }}
+          merge-multiple: true
+          path: ${{ steps.staging.outputs.directory }}
+      - name: Sign release binaries
+        shell: powershell
+        working-directory: ${{ steps.staging.outputs.directory }}
+        run: |
+          $files = @('game_overlay.node')
+          foreach ($file in $files) {
+            if (-not (Test-Path -LiteralPath $file -PathType Leaf)) {
+              throw "Missing release binary: $file"
+            }
+          }
+          $fileList = Join-Path $PWD 'signing-files.txt'
+          $paths = @($files | ForEach-Object { Join-Path $PWD $_ })
+          [IO.File]::WriteAllLines($fileList, [string[]]$paths)
+          logisign client --client logitech-cpg-sign-client --app streamlabs --filelist $fileList
+          if ($LASTEXITCODE -ne 0) { throw "logisign failed with exit code $LASTEXITCODE" }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        id: upload_signed_binaries
+        with:
+          name: signed-windows-binaries
+          path: |
+            ${{ steps.staging.outputs.directory }}/game_overlay.node
+          if-no-files-found: error
+          retention-days: 7
+      - name: Remove signing files
+        if: always() && steps.staging.outputs.directory != ''
+        shell: powershell
+        working-directory: ${{ steps.staging.outputs.directory }}
+        run: |
+          foreach ($file in @('game_overlay.node', 'signing-files.txt')) {
+            if (Test-Path -LiteralPath $file) {
+              Remove-Item -LiteralPath $file -Force
+            }
+          }
+
+  upload_release_package:
+    needs: [build, sign_windows_release]
     name: 'Upload release package'
     runs-on: windows-2022
-    if: startsWith(github.ref, 'refs/tags/')
+    if: >-
+      !cancelled() && github.ref_type == 'tag' && needs.build.result == 'success' &&
+      (needs.sign_windows_release.result == 'success' || needs.build.outputs.sign_release != 'true')
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: needs.build.outputs.sign_release == 'true'
+        with:
+          persist-credentials: false
       - name: Get the version
         id: get_version
         run: echo "VERSION=${GITHUB_REF/refs\/tags\//}" >> $GITHUB_OUTPUT
         shell: bash
       - name: Get build from cache
+        if: needs.build.outputs.sign_release != 'true'
         id: cache-check
-        uses: actions/cache@v3
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{env.BUILD_DIRECTORY}}
-          key: ${{ runner.os }}-build-${{ github.sha }}
+          key: ${{ needs.build.outputs.cache_key }}
       - name: Check cache
-        if: steps.cache-check.outputs.cache-hit != 'true'
+        if: needs.build.outputs.sign_release != 'true' && steps.cache-check.outputs.cache-hit != 'true'
         run: exit 1
+      - name: Check hosted release artifact IDs
+        if: needs.build.outputs.sign_release == 'true'
+        env:
+          RELEASE_PACKAGE_ID: ${{ needs.build.outputs.package_id }}
+          SIGNED_BINARIES_ID: ${{ needs.sign_windows_release.outputs.signed_binaries_id }}
+        shell: pwsh
+        run: |
+          if ($env:RELEASE_PACKAGE_ID -notmatch '^[0-9]+$' -or $env:SIGNED_BINARIES_ID -notmatch '^[0-9]+$') {
+            throw 'Expected exactly one artifact ID for each hosted release input'
+          }
+      - name: Download Windows release package
+        if: needs.build.outputs.sign_release == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          artifact-ids: ${{ needs.build.outputs.package_id }}
+          merge-multiple: true
+          path: ${{ env.BUILD_DIRECTORY }}/${{ env.DISTRIBUTE_DIRECTORY }}/${{ env.PACKAGE_DIRECTORY }}
+      - name: Download signed release binaries
+        if: needs.build.outputs.sign_release == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          artifact-ids: ${{ needs.sign_windows_release.outputs.signed_binaries_id }}
+          merge-multiple: true
+          path: signed-windows-binaries
+      - name: Verify and stage signed release binaries
+        if: needs.build.outputs.sign_release == 'true'
+        shell: pwsh
+        run: |
+          . ./ci/Assert-SignedPeMatchesSource.ps1
+          $package = "$env:BUILD_DIRECTORY/$env:DISTRIBUTE_DIRECTORY/$env:PACKAGE_DIRECTORY"
+          foreach ($name in @('game_overlay.node')) {
+            $file = Join-Path 'signed-windows-binaries' $name
+            $signature = Get-AuthenticodeSignature -LiteralPath $file
+            if ($signature.Status -ne 'Valid' -or $signature.SignatureType -ne 'Authenticode' -or
+                $null -eq $signature.TimeStamperCertificate -or
+                $signature.SignerCertificate.GetNameInfo('SimpleName', $false) -ne 'Logitech Inc') {
+              throw "Expected a valid timestamped embedded Logitech Inc signature on $file (status: $($signature.Status))"
+            }
+            $source = Join-Path $package $name
+            Assert-SignedPeMatchesSource -Source $source -Signed $file
+            Copy-Item -LiteralPath $file -Destination $source
+            Write-Host "$name SHA-256: $((Get-FileHash -LiteralPath $file).Hash)"
+          }
       - name: Tar artifact for deployment
         run: tar -cvzf ${{env.TARGET_ARTIFACT}}.tar.gz -C ${{env.INSTALL_DISTRIBUTE_PATH}} ${{env.PACKAGE_DIRECTORY}}
         env:
           TARGET_ARTIFACT: ${{env.PACKAGE_NAME}}-${{ steps.get_version.outputs.VERSION }}-win64
           INSTALL_DISTRIBUTE_PATH: "${{env.BUILD_DIRECTORY}}/${{env.DISTRIBUTE_DIRECTORY}}"
       - name: Configure AWS credentials
-        uses: aws-actions/configure-aws-credentials@v1
+        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
         with:
           aws-access-key-id: ${{secrets.AWS_RELEASE_ACCESS_KEY_ID}}
           aws-secret-access-key: ${{secrets.AWS_RELEASE_SECRET_ACCESS_KEY}}
           aws-region: us-west-2
       - name: Deploy
+        if: needs.build.outputs.sign_release != 'true'
         run: aws s3 cp ${{env.TARGET_ARTIFACT}}.tar.gz s3://${{env.RELEASE_BUCKET}} --acl public-read
+        env:
+          TARGET_ARTIFACT: ${{env.PACKAGE_NAME}}-${{ steps.get_version.outputs.VERSION }}-win64
+      - name: Publish signed release under an immutable key
+        if: needs.build.outputs.sign_release == 'true'
+        shell: pwsh
+        run: |
+          Write-Host "Archive SHA-256: $((Get-FileHash -LiteralPath "$env:TARGET_ARTIFACT.tar.gz").Hash)"
+          aws s3api put-object --bucket $env:RELEASE_BUCKET --key "${env:TARGET_ARTIFACT}-signed.tar.gz" `
+            --body "${env:TARGET_ARTIFACT}.tar.gz" --acl public-read --if-none-match '*'
+          if ($LASTEXITCODE -ne 0) { throw "Signed release publish failed with exit code $LASTEXITCODE" }
         env:
           TARGET_ARTIFACT: ${{env.PACKAGE_NAME}}-${{ steps.get_version.outputs.VERSION }}-win64
