@@ -30,8 +30,10 @@ jobs:
     runs-on: windows-2022
     outputs:
       sign_release: ${{ steps.release_mode.outputs.enabled }}
+      package_id: ${{ steps.upload_release_package.outputs.artifact-id }}
+      signing_inputs_id: ${{ steps.upload_signing_inputs.outputs.artifact-id }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Show GitHub context
         env:
           GITHUB_CONTEXT: ${{ toJson(github) }}
@@ -61,20 +63,28 @@ jobs:
           PACKAGE_PATH: "${{env.BUILD_DIRECTORY}}/${{env.DISTRIBUTE_DIRECTORY}}/${{env.PACKAGE_DIRECTORY}}"
       - name: Select Windows release mode
         id: release_mode
-        if: github.event_name == 'push' && github.ref_type == 'tag' && github.ref_protected && vars.WINDOWS_RELEASE_SIGNING == 'true'
-        run: '"enabled=true" >> $env:GITHUB_OUTPUT'
+        if: github.event_name == 'push' && github.ref_type == 'tag' && vars.WINDOWS_RELEASE_SIGNING == 'true'
+        env:
+          RELEASE_REF_PROTECTED: ${{ github.ref_protected }}
+        run: |
+          if ($env:RELEASE_REF_PROTECTED -ne 'true') {
+            throw 'Windows release signing requires a protected release tag'
+          }
+          "enabled=true" >> $env:GITHUB_OUTPUT
         shell: pwsh
       - name: Upload Windows release package
+        id: upload_release_package
         if: steps.release_mode.outputs.enabled == 'true'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: windows-release-package
           path: ${{ env.BUILD_DIRECTORY }}/${{ env.DISTRIBUTE_DIRECTORY }}/${{ env.PACKAGE_DIRECTORY }}/
           if-no-files-found: error
           retention-days: 7
       - name: Upload release binaries for signing
+        id: upload_signing_inputs
         if: steps.release_mode.outputs.enabled == 'true'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: unsigned-windows-binaries
           path: |
@@ -117,7 +127,7 @@ jobs:
         if: steps.cache-check.outputs.cache-hit != 'true'
         run: exit 1
       - name: Fetch symsrv-scripts
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 2
           repository: streamlabs/symsrv-scripts
@@ -133,6 +143,8 @@ jobs:
     needs: build
     if: needs.build.outputs.sign_release == 'true'
     runs-on: signing
+    outputs:
+      signed_binaries_id: ${{ steps.upload_signed_binaries.outputs.artifact-id }}
     environment: windows-release-signing
     timeout-minutes: 15
     steps:
@@ -143,9 +155,10 @@ jobs:
           $directory = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString())
           New-Item -Path $directory -ItemType Directory -ErrorAction Stop | Out-Null
           "directory=$directory" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: unsigned-windows-binaries
+          artifact-ids: ${{ needs.build.outputs.signing_inputs_id || 'missing' }}
+          merge-multiple: true
           path: ${{ steps.staging.outputs.directory }}
       - name: Sign release binaries
         shell: powershell
@@ -162,7 +175,8 @@ jobs:
           [IO.File]::WriteAllLines($fileList, [string[]]$paths)
           logisign client --client logitech-cpg-sign-client --app streamlabs --filelist $fileList
           if ($LASTEXITCODE -ne 0) { throw "logisign failed with exit code $LASTEXITCODE" }
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        id: upload_signed_binaries
         with:
           name: signed-windows-binaries
           path: |
@@ -188,7 +202,7 @@ jobs:
       !cancelled() && github.ref_type == 'tag' && needs.build.result == 'success' &&
       (needs.sign_windows_release.result == 'success' || needs.build.outputs.sign_release != 'true')
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         if: needs.build.outputs.sign_release == 'true'
         with:
           persist-credentials: false
@@ -206,17 +220,29 @@ jobs:
       - name: Check cache
         if: needs.build.outputs.sign_release != 'true' && steps.cache-check.outputs.cache-hit != 'true'
         run: exit 1
+      - name: Check hosted release artifact IDs
+        if: needs.build.outputs.sign_release == 'true'
+        env:
+          RELEASE_PACKAGE_ID: ${{ needs.build.outputs.package_id }}
+          SIGNED_BINARIES_ID: ${{ needs.sign_windows_release.outputs.signed_binaries_id }}
+        shell: pwsh
+        run: |
+          if ($env:RELEASE_PACKAGE_ID -notmatch '^[0-9]+$' -or $env:SIGNED_BINARIES_ID -notmatch '^[0-9]+$') {
+            throw 'Expected exactly one artifact ID for each hosted release input'
+          }
       - name: Download Windows release package
         if: needs.build.outputs.sign_release == 'true'
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: windows-release-package
+          artifact-ids: ${{ needs.build.outputs.package_id }}
+          merge-multiple: true
           path: ${{ env.BUILD_DIRECTORY }}/${{ env.DISTRIBUTE_DIRECTORY }}/${{ env.PACKAGE_DIRECTORY }}
       - name: Download signed release binaries
         if: needs.build.outputs.sign_release == 'true'
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: signed-windows-binaries
+          artifact-ids: ${{ needs.sign_windows_release.outputs.signed_binaries_id }}
+          merge-multiple: true
           path: signed-windows-binaries
       - name: Verify and stage signed release binaries
         if: needs.build.outputs.sign_release == 'true'
@@ -228,8 +254,9 @@ jobs:
             $file = Join-Path 'signed-windows-binaries' $name
             $signature = Get-AuthenticodeSignature -LiteralPath $file
             if ($signature.Status -ne 'Valid' -or $signature.SignatureType -ne 'Authenticode' -or
+                $null -eq $signature.TimeStamperCertificate -or
                 $signature.SignerCertificate.GetNameInfo('SimpleName', $false) -ne 'Logitech Inc') {
-              throw "Expected a valid embedded Logitech Inc signature on $file (status: $($signature.Status))"
+              throw "Expected a valid timestamped embedded Logitech Inc signature on $file (status: $($signature.Status))"
             }
             $source = Join-Path $package $name
             Assert-SignedPeMatchesSource -Source $source -Signed $file
