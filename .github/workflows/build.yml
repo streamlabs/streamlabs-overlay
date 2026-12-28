@@ -31,6 +31,7 @@ jobs:
     outputs:
       sign_release: ${{ steps.release_mode.outputs.enabled }}
       package_id: ${{ steps.upload_release_package.outputs.artifact-id }}
+      cache_key: ${{ steps.build_cache_key.outputs.key }}
       signing_inputs_id: ${{ steps.upload_signing_inputs.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -43,13 +44,13 @@ jobs:
         run: echo "VERSION=${GITHUB_REF/refs\/tags\//}" >> $GITHUB_OUTPUT
         shell: bash
       - name: Install Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '24.x'
       - name: Install dependencies
         run: yarn install --immutable --immutable-cache --check-cache
       - name: Add MSBuild to PATH
-        uses: microsoft/setup-msbuild@v1
+        uses: microsoft/setup-msbuild@ede762b26a2de8d110bb5a3db4d7e0e080c0e917 # v1
       - name: Configure
         run: cmake -H"${{ github.workspace }}" -B"${{env.BUILD_DIRECTORY}}" -G"Visual Studio 17 2022" -A x64 -DNODEJS_VERSION="${{env.ELECTRON_VERSION}}" -DCMAKE_INSTALL_PREFIX="${{env.INSTALL_PACKAGE_PATH}}"
         env:
@@ -66,9 +67,13 @@ jobs:
         if: github.event_name == 'push' && github.ref_type == 'tag' && vars.WINDOWS_RELEASE_SIGNING == 'true'
         env:
           RELEASE_REF_PROTECTED: ${{ github.ref_protected }}
+          SIGNING_RUNNER_GROUP: ${{ vars.WINDOWS_SIGNING_RUNNER_GROUP }}
         run: |
           if ($env:RELEASE_REF_PROTECTED -ne 'true') {
             throw 'Windows release signing requires a protected release tag'
+          }
+          if ([string]::IsNullOrWhiteSpace($env:SIGNING_RUNNER_GROUP)) {
+            throw 'Configure the restricted WINDOWS_SIGNING_RUNNER_GROUP before enabling release signing'
           }
           "enabled=true" >> $env:GITHUB_OUTPUT
         shell: pwsh
@@ -91,11 +96,20 @@ jobs:
             ${{ env.BUILD_DIRECTORY }}/${{ env.DISTRIBUTE_DIRECTORY }}/${{ env.PACKAGE_DIRECTORY }}/game_overlay.node
           if-no-files-found: error
           retention-days: 7
+      - name: Choose build cache key
+        id: build_cache_key
+        shell: pwsh
+        run: |
+          $key = "${env:RUNNER_OS}-build-$env:GITHUB_SHA"
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $key += "-${env:GITHUB_RUN_ID}-$env:GITHUB_RUN_ATTEMPT"
+          }
+          "key=$key" >> $env:GITHUB_OUTPUT
       - name: Cache build
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{env.BUILD_DIRECTORY}}
-          key: ${{ runner.os }}-build-${{ github.sha }}
+          key: ${{ steps.build_cache_key.outputs.key }}
 
   upload_debug_symbols:
     needs: build
@@ -119,10 +133,10 @@ jobs:
         shell: powershell
       - name: Get build from cache
         id: cache-check
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{env.BUILD_DIRECTORY}}
-          key: ${{ runner.os }}-build-${{ github.sha }}
+          key: ${{ needs.build.outputs.cache_key }}
       - name: Check cache
         if: steps.cache-check.outputs.cache-hit != 'true'
         run: exit 1
@@ -142,7 +156,9 @@ jobs:
   sign_windows_release:
     needs: build
     if: needs.build.outputs.sign_release == 'true'
-    runs-on: signing
+    runs-on:
+      group: ${{ vars.WINDOWS_SIGNING_RUNNER_GROUP }}
+      labels: signing
     outputs:
       signed_binaries_id: ${{ steps.upload_signed_binaries.outputs.artifact-id }}
     environment: windows-release-signing
@@ -213,10 +229,10 @@ jobs:
       - name: Get build from cache
         if: needs.build.outputs.sign_release != 'true'
         id: cache-check
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{env.BUILD_DIRECTORY}}
-          key: ${{ runner.os }}-build-${{ github.sha }}
+          key: ${{ needs.build.outputs.cache_key }}
       - name: Check cache
         if: needs.build.outputs.sign_release != 'true' && steps.cache-check.outputs.cache-hit != 'true'
         run: exit 1
